@@ -3,7 +3,7 @@ The Nutanix plugin connects Termix to Nutanix Prism Central (and optionally Pris
 ## Turn it on
 
 1. Install the Nutanix plugin from Plugins.
-2. Open Settings, Plugins, Nutanix and enter your Prism Central URL (for example `https://prism.example.com:9440`), username, and password.
+2. Open Settings, Plugins, Nutanix and enter your Prism Central URL (for example `https://prism.example.com:9440`), username, and password. Both Prism URLs must use `https://`; the plugin refuses plain `http://`, because it sends the Prism login with every request.
 3. Optionally enter your Prism Element cluster URL to include storage containers and hypervisor CPU/memory usage percentages.
 4. Enable **Allow self-signed TLS certificates** only if your Prism appliance does not present a trusted CA certificate.
 

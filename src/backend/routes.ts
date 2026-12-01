@@ -10,6 +10,9 @@ import {
   VALID_VM_UUID_RE,
 } from "./prism.js";
 
+const MAX_IMPORT_UUIDS = 1000;
+const MAX_FOLDER_LENGTH = 128;
+
 export function registerRoutes(router: Router, ctx: PluginContext): void {
   /**
    * @openapi
@@ -180,19 +183,36 @@ export function registerRoutes(router: Router, ctx: PluginContext): void {
           .json({ error: "Nutanix Prism Central is not configured" });
       }
 
+      if (
+        Array.isArray(req.body?.uuids) &&
+        req.body.uuids.length > MAX_IMPORT_UUIDS
+      ) {
+        return res
+          .status(400)
+          .json({ error: `At most ${MAX_IMPORT_UUIDS} VMs per import` });
+      }
       const requestedUuids = Array.isArray(req.body?.uuids)
         ? new Set(
             req.body.uuids
               .filter(
                 (value: unknown): value is string => typeof value === "string",
               )
-              .map((value: string) => value.trim()),
+              .map((value: string) => value.trim())
+              .filter((value: string) => VALID_VM_UUID_RE.test(value)),
           )
         : null;
-      const folder =
-        typeof req.body?.folder === "string" && req.body.folder.trim()
-          ? req.body.folder.trim()
-          : config.defaultFolder;
+      const rawFolder =
+        typeof req.body?.folder === "string" ? req.body.folder : "";
+      // eslint-disable-next-line no-control-regex
+      const cleanFolder = rawFolder
+        .replace(/[\u0000-\u001f\u007f]/g, "")
+        .trim();
+      if (cleanFolder.length > MAX_FOLDER_LENGTH) {
+        return res.status(400).json({
+          error: `Folder name is longer than ${MAX_FOLDER_LENGTH} characters`,
+        });
+      }
+      const folder = cleanFolder || config.defaultFolder;
 
       try {
         const inventory = await collectInventory(ctx, { force: true });

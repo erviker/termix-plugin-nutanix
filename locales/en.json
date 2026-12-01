@@ -109,12 +109,12 @@
     "admin": {
       "prismUrl": {
         "label": "Prism Central URL",
-        "description": "Base URL for Nutanix Prism Central (e.g. https://prism.example.com:9440).",
+        "description": "Base URL for Nutanix Prism Central (e.g. https://prism.example.com:9440). Must use https://.",
         "placeholder": "https://prism.example.com:9440"
       },
       "peUrl": {
         "label": "Prism Element URL (optional)",
-        "description": "Optional base URL for Prism Element (AOS v2 API) to include storage containers and per-host telemetry.",
+        "description": "Optional base URL for Prism Element (AOS v2 API) to include storage containers and per-host telemetry. Must use https://.",
         "placeholder": "https://cluster.example.com:9440"
       },
       "username": {

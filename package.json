@@ -1,7 +1,7 @@
 {
   "name": "termix-plugin-nutanix",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Termix plugin for Nutanix Prism Central & Prism Element monitoring, VM power control, and host discovery.",
   "repository": {
     "type": "git",

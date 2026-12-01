@@ -16,7 +16,8 @@ import type {
 
 const CACHE_TTL_MS = 15_000;
 const REQUEST_TIMEOUT_MS = 15_000;
-export const VALID_VM_UUID_RE = /^[a-zA-Z0-9-]+$/;
+export const VALID_VM_UUID_RE = /^[a-zA-Z0-9-]{1,64}$/;
+const ERROR_BODY_LOG_CHARS = 500;
 
 const VM_GROUP_ATTRIBUTES = [
   "hypervisor_cpu_usage_ppm",
@@ -31,10 +32,22 @@ const VM_GROUP_ATTRIBUTES = [
   "hypervisor_num_transmitted_bytes",
 ];
 
+// Prism data only. Links to Termix hosts depend on who asks (ctx.hosts lists the actor's hosts),
+// so they are added per request and never cached or shared between users.
+interface PrismSnapshot {
+  fetchedAt: string;
+  clusters: NutanixCluster[];
+  hosts: Array<Omit<NutanixHost, "vmOverview">>;
+  containers: NutanixStorageContainer[];
+  vms: NutanixVm[];
+  singleHostFallback: boolean;
+  summary: NutanixSummary;
+}
+
 interface CacheEntry {
   key: string;
   expiresAt: number;
-  data: NutanixStatusResponse;
+  data: PrismSnapshot;
 }
 
 let cachedStatus: CacheEntry | null = null;
@@ -123,8 +136,11 @@ export async function prismRequest<T = Record<string, unknown>>(
     throw new Error(`Invalid Nutanix endpoint URL: ${baseUrl}`);
   }
 
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Unsupported Nutanix URL protocol: ${parsed.protocol}`);
+  // Basic auth over plain HTTP would send the Prism password in clear text.
+  if (parsed.protocol !== "https:") {
+    throw new Error(
+      `Nutanix endpoint must use https:// (got ${parsed.protocol.replace(":", "")})`,
+    );
   }
 
   const credentials = Buffer.from(
@@ -159,15 +175,25 @@ export async function prismRequest<T = Record<string, unknown>>(
   }
 
   if (!response.ok) {
+    // The body can hold Prism internals; keep it in the server log, not in the reply to the user.
     const errText = await response.text().catch(() => "");
-    const suffix = errText ? `: ${errText.slice(0, 200)}` : "";
+    if (errText) {
+      ctx.log.warn(
+        `Nutanix API ${method} ${pathname} HTTP ${response.status}: ${errText.slice(0, ERROR_BODY_LOG_CHARS)}`,
+      );
+    }
     throw new Error(
-      `Nutanix API ${method} ${pathname} failed with HTTP ${response.status}${suffix}`,
+      `Nutanix API ${method} ${pathname} failed with HTTP ${response.status}`,
     );
   }
 
   const rawText = await response.text();
-  return (rawText ? JSON.parse(rawText) : {}) as T;
+  if (!rawText) return {} as T;
+  try {
+    return JSON.parse(rawText) as T;
+  } catch {
+    throw new Error(`Nutanix API ${method} ${pathname} returned invalid JSON`);
+  }
 }
 
 function toNumber(value: unknown, fallback = 0): number {
@@ -394,14 +420,83 @@ export async function collectInventory(
   }
 
   const cacheKey = `${config.prismUrl}|${config.peUrl}|${config.username}`;
+  let snapshot: PrismSnapshot;
   if (
     !options?.force &&
     cachedStatus &&
     cachedStatus.key === cacheKey &&
     cachedStatus.expiresAt > Date.now()
   ) {
-    return cachedStatus.data;
+    snapshot = cachedStatus.data;
+  } else {
+    snapshot = await fetchPrismSnapshot(ctx, config, options?.signal);
+    cachedStatus = {
+      key: cacheKey,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+      data: snapshot,
+    };
   }
+
+  const termixHosts = await ctx.hosts
+    .list()
+    .catch(() => [] as PluginHostSummary[]);
+  return linkSnapshot(config, snapshot, termixHosts);
+}
+
+function linkSnapshot(
+  config: NutanixConfig,
+  snapshot: PrismSnapshot,
+  termixHosts: PluginHostSummary[],
+): NutanixStatusResponse {
+  const hostsByIp = new Map<string, PluginHostSummary>();
+  const hostsByName = new Map<string, PluginHostSummary>();
+  for (const host of termixHosts) {
+    if (host.ip) hostsByIp.set(host.ip.trim(), host);
+    if (host.name) hostsByName.set(host.name.trim().toLowerCase(), host);
+  }
+
+  const vms: NutanixVm[] = snapshot.vms.map((vm) => {
+    const linked = matchTermixHost(vm.name, vm.ipList, hostsByIp, hostsByName);
+    return {
+      ...vm,
+      linkedHostId: linked ? linked.id : null,
+      linkedHostName: linked ? linked.name : null,
+    };
+  });
+
+  const hosts: NutanixHost[] = snapshot.hosts.map((host) => ({
+    ...host,
+    vmOverview: buildNodeVmOverview(
+      {
+        uuid: host.uuid,
+        name: host.name,
+        hypervisorAddress: host.hypervisorAddress,
+        numVms: host.numVms,
+      },
+      vms,
+      snapshot.singleHostFallback,
+    ),
+  }));
+
+  return {
+    configured: true,
+    prismUrl: config.prismUrl,
+    peUrl: config.peUrl,
+    fetchedAt: snapshot.fetchedAt,
+    summary: snapshot.summary,
+    clusters: snapshot.clusters,
+    hosts,
+    containers: snapshot.containers,
+    vms,
+  };
+}
+
+async function fetchPrismSnapshot(
+  ctx: PluginContext,
+  config: NutanixConfig,
+  signal?: AbortSignal,
+): Promise<PrismSnapshot> {
+  const options = { signal };
 
   const v3ListBody = (length: number) => ({
     kind: undefined,
@@ -416,46 +511,44 @@ export async function collectInventory(
     })),
   };
 
-  const [clustersRes, hostsRes, vmsRes, vmGroupsRes, termixHosts] =
-    await Promise.all([
-      prismRequest<{ entities?: PrismEntity[] }>(
-        ctx,
-        config.prismUrl,
-        config,
-        "POST",
-        "/api/nutanix/v3/clusters/list",
-        v3ListBody(100),
-        options?.signal,
-      ),
-      prismRequest<{ entities?: PrismEntity[] }>(
-        ctx,
-        config.prismUrl,
-        config,
-        "POST",
-        "/api/nutanix/v3/hosts/list",
-        v3ListBody(200),
-        options?.signal,
-      ),
-      prismRequest<{ entities?: PrismEntity[] }>(
-        ctx,
-        config.prismUrl,
-        config,
-        "POST",
-        "/api/nutanix/v3/vms/list",
-        v3ListBody(500),
-        options?.signal,
-      ),
-      prismRequest<PrismEntity>(
-        ctx,
-        config.prismUrl,
-        config,
-        "POST",
-        "/api/nutanix/v3/groups",
-        groupsBody,
-        options?.signal,
-      ).catch(() => null),
-      ctx.hosts.list().catch(() => [] as PluginHostSummary[]),
-    ]);
+  const [clustersRes, hostsRes, vmsRes, vmGroupsRes] = await Promise.all([
+    prismRequest<{ entities?: PrismEntity[] }>(
+      ctx,
+      config.prismUrl,
+      config,
+      "POST",
+      "/api/nutanix/v3/clusters/list",
+      v3ListBody(100),
+      options?.signal,
+    ),
+    prismRequest<{ entities?: PrismEntity[] }>(
+      ctx,
+      config.prismUrl,
+      config,
+      "POST",
+      "/api/nutanix/v3/hosts/list",
+      v3ListBody(200),
+      options?.signal,
+    ),
+    prismRequest<{ entities?: PrismEntity[] }>(
+      ctx,
+      config.prismUrl,
+      config,
+      "POST",
+      "/api/nutanix/v3/vms/list",
+      v3ListBody(500),
+      options?.signal,
+    ),
+    prismRequest<PrismEntity>(
+      ctx,
+      config.prismUrl,
+      config,
+      "POST",
+      "/api/nutanix/v3/groups",
+      groupsBody,
+      options?.signal,
+    ).catch(() => null),
+  ]);
 
   let peHostsRaw: PrismEntity[] = [];
   let peContainersRaw: PrismEntity[] = [];
@@ -539,13 +632,6 @@ export async function collectInventory(
       };
     });
 
-  const hostsByIp = new Map<string, PluginHostSummary>();
-  const hostsByName = new Map<string, PluginHostSummary>();
-  for (const host of termixHosts) {
-    if (host.ip) hostsByIp.set(host.ip.trim(), host);
-    if (host.name) hostsByName.set(host.name.trim().toLowerCase(), host);
-  }
-
   let runningVms = 0;
   let stoppedVms = 0;
 
@@ -573,7 +659,6 @@ export async function collectInventory(
         entity.status?.cluster_reference?.uuid ??
           entity.spec?.cluster_reference?.uuid,
       );
-      const linked = matchTermixHost(name, ipList, hostsByIp, hostsByName);
       const telemetry = buildVmTelemetry(
         powerState,
         memoryMb,
@@ -599,8 +684,8 @@ export async function collectInventory(
         memoryMb,
         ipList,
         primaryIp: ipList.find((ip) => ip.includes(".")) ?? ipList[0] ?? null,
-        linkedHostId: linked ? linked.id : null,
-        linkedHostName: linked ? linked.name : null,
+        linkedHostId: null,
+        linkedHostName: null,
         telemetry,
       };
     },
@@ -622,111 +707,108 @@ export async function collectInventory(
   const rawHostsList = asArray<PrismEntity>(hostsRes.entities);
   const singleHostFallback = rawHostsList.length === 1;
 
-  const hosts: NutanixHost[] = rawHostsList.map((entity) => {
-    const uuid = toString(entity.metadata?.uuid);
-    const res = entity.status?.resources ?? entity.spec?.resources ?? {};
-    const peHost = peHostByUuid.get(uuid);
-    const peStats = peHost?.stats ?? {};
-    const peUsage = peHost?.usage_stats ?? {};
-    const clusterUuid = toString(
-      entity.status?.cluster_reference?.uuid ??
-        entity.spec?.cluster_reference?.uuid ??
-        peHost?.cluster_uuid,
-    );
+  const hosts: Array<Omit<NutanixHost, "vmOverview">> = rawHostsList.map(
+    (entity) => {
+      const uuid = toString(entity.metadata?.uuid);
+      const res = entity.status?.resources ?? entity.spec?.resources ?? {};
+      const peHost = peHostByUuid.get(uuid);
+      const peStats = peHost?.stats ?? {};
+      const peUsage = peHost?.usage_stats ?? {};
+      const clusterUuid = toString(
+        entity.status?.cluster_reference?.uuid ??
+          entity.spec?.cluster_reference?.uuid ??
+          peHost?.cluster_uuid,
+      );
 
-    const numCpuCores = toNumber(peHost?.num_cpu_cores ?? res.num_cpu_cores);
-    const numCpuSockets = toNumber(
-      peHost?.num_cpu_sockets ?? res.num_cpu_sockets,
-    );
-    const cpuCapacityHz = toNumber(
-      peHost?.cpu_capacity_in_hz ?? res.cpu_capacity_hz,
-    );
+      const numCpuCores = toNumber(peHost?.num_cpu_cores ?? res.num_cpu_cores);
+      const numCpuSockets = toNumber(
+        peHost?.num_cpu_sockets ?? res.num_cpu_sockets,
+      );
+      const cpuCapacityHz = toNumber(
+        peHost?.cpu_capacity_in_hz ?? res.cpu_capacity_hz,
+      );
 
-    const cpuUsagePct = ppmToPct(
-      peStats["hypervisor_cpu_usage_ppm"] ??
-        peUsage["hypervisor_cpu_usage_ppm"],
-    );
-    const memoryUsagePct = ppmToPct(
-      peStats["hypervisor_memory_usage_ppm"] ??
-        peUsage["hypervisor_memory_usage_ppm"],
-    );
+      const cpuUsagePct = ppmToPct(
+        peStats["hypervisor_cpu_usage_ppm"] ??
+          peUsage["hypervisor_cpu_usage_ppm"],
+      );
+      const memoryUsagePct = ppmToPct(
+        peStats["hypervisor_memory_usage_ppm"] ??
+          peUsage["hypervisor_memory_usage_ppm"],
+      );
 
-    const memoryBytes = toNumber(
-      peHost?.memory_capacity_in_bytes ??
-        toNumber(res.memory_capacity_mib) * 1024 * 1024,
-    );
-    const memoryUsedBytes =
-      memoryUsagePct !== null && memoryBytes > 0
-        ? Math.round((memoryBytes * memoryUsagePct) / 100)
-        : 0;
+      const memoryBytes = toNumber(
+        peHost?.memory_capacity_in_bytes ??
+          toNumber(res.memory_capacity_mib) * 1024 * 1024,
+      );
+      const memoryUsedBytes =
+        memoryUsagePct !== null && memoryBytes > 0
+          ? Math.round((memoryBytes * memoryUsagePct) / 100)
+          : 0;
 
-    const diskCapacityBytes = toNumber(peUsage["storage.capacity_bytes"]);
-    const diskUsedBytes = toNumber(peUsage["storage.usage_bytes"]);
-    const diskFreeBytes = toNumber(
-      peUsage["storage.free_bytes"],
-      Math.max(0, diskCapacityBytes - diskUsedBytes),
-    );
-    const diskUsagePct =
-      diskCapacityBytes > 0
-        ? Math.round((diskUsedBytes / diskCapacityBytes) * 1000) / 10
-        : null;
+      const diskCapacityBytes = toNumber(peUsage["storage.capacity_bytes"]);
+      const diskUsedBytes = toNumber(peUsage["storage.usage_bytes"]);
+      const diskFreeBytes = toNumber(
+        peUsage["storage.free_bytes"],
+        Math.max(0, diskCapacityBytes - diskUsedBytes),
+      );
+      const diskUsagePct =
+        diskCapacityBytes > 0
+          ? Math.round((diskUsedBytes / diskCapacityBytes) * 1000) / 10
+          : null;
 
-    totalCpuCores += numCpuCores;
-    if (cpuUsagePct !== null) cpuPctValues.push(cpuUsagePct);
-    totalMemoryBytes += memoryBytes;
-    usedMemoryBytes += memoryUsedBytes;
-    hostDiskTotalBytes += diskCapacityBytes;
-    hostDiskUsedBytes += diskUsedBytes;
+      totalCpuCores += numCpuCores;
+      if (cpuUsagePct !== null) cpuPctValues.push(cpuUsagePct);
+      totalMemoryBytes += memoryBytes;
+      usedMemoryBytes += memoryUsedBytes;
+      hostDiskTotalBytes += diskCapacityBytes;
+      hostDiskUsedBytes += diskUsedBytes;
 
-    const name = toString(
-      entity.status?.name ?? entity.spec?.name ?? peHost?.name,
-      uuid,
-    );
-    const hypervisorAddress = toString(
-      peHost?.hypervisor_address ?? res.hypervisor?.ip,
-    );
-    const numVms = toNumber(peHost?.num_vms ?? res.hypervisor?.num_vms);
+      const name = toString(
+        entity.status?.name ?? entity.spec?.name ?? peHost?.name,
+        uuid,
+      );
+      const hypervisorAddress = toString(
+        peHost?.hypervisor_address ?? res.hypervisor?.ip,
+      );
+      const numVms = toNumber(peHost?.num_vms ?? res.hypervisor?.num_vms);
 
-    return {
-      uuid,
-      name,
-      clusterName:
-        toString(entity.status?.cluster_reference?.name) ||
-        clusterNameByUuid.get(clusterUuid) ||
-        "",
-      hypervisorAddress,
-      controllerIp: toString(
-        peHost?.controller_vm_backplane_ip ?? res.controller_vm?.ip,
-      ),
-      hypervisorVersion: toString(
-        peHost?.hypervisor_full_name ??
-          res.hypervisor?.hypervisor_full_name ??
-          res.hypervisor?.type,
-        "AHV",
-      ),
-      numCpuCores,
-      numCpuSockets,
-      cpuCapacityHz,
-      memoryBytes,
-      memoryUsedBytes,
-      cpuUsagePct,
-      memoryUsagePct,
-      diskCapacityBytes,
-      diskUsedBytes,
-      diskFreeBytes,
-      diskUsagePct,
-      iops: toNumber(peStats["controller_num_iops"]),
-      ioBandwidthKbps: toNumber(peStats["controller_io_bandwidth_kBps"]),
-      numVms,
-      serial: toString(peHost?.serial ?? res.serial_number),
-      state: toString(peHost?.state ?? res.host_type, "NORMAL"),
-      vmOverview: buildNodeVmOverview(
-        { uuid, name, hypervisorAddress, numVms },
-        vms,
-        singleHostFallback,
-      ),
-    };
-  });
+      return {
+        uuid,
+        name,
+        clusterName:
+          toString(entity.status?.cluster_reference?.name) ||
+          clusterNameByUuid.get(clusterUuid) ||
+          "",
+        hypervisorAddress,
+        controllerIp: toString(
+          peHost?.controller_vm_backplane_ip ?? res.controller_vm?.ip,
+        ),
+        hypervisorVersion: toString(
+          peHost?.hypervisor_full_name ??
+            res.hypervisor?.hypervisor_full_name ??
+            res.hypervisor?.type,
+          "AHV",
+        ),
+        numCpuCores,
+        numCpuSockets,
+        cpuCapacityHz,
+        memoryBytes,
+        memoryUsedBytes,
+        cpuUsagePct,
+        memoryUsagePct,
+        diskCapacityBytes,
+        diskUsedBytes,
+        diskFreeBytes,
+        diskUsagePct,
+        iops: toNumber(peStats["controller_num_iops"]),
+        ioBandwidthKbps: toNumber(peStats["controller_io_bandwidth_kBps"]),
+        numVms,
+        serial: toString(peHost?.serial ?? res.serial_number),
+        state: toString(peHost?.state ?? res.host_type, "NORMAL"),
+      };
+    },
+  );
 
   let containerStorageTotalBytes = 0;
   let containerStorageUsedBytes = 0;
@@ -776,11 +858,9 @@ export async function collectInventory(
   const usedStorageBytes =
     hostDiskTotalBytes > 0 ? hostDiskUsedBytes : containerStorageUsedBytes;
 
-  const payload: NutanixStatusResponse = {
-    configured: true,
-    prismUrl: config.prismUrl,
-    peUrl: config.peUrl,
+  return {
     fetchedAt: new Date().toISOString(),
+    singleHostFallback,
     summary: {
       clusterCount: clusters.length,
       hostCount: hosts.length,
@@ -800,14 +880,6 @@ export async function collectInventory(
     containers,
     vms,
   };
-
-  cachedStatus = {
-    key: cacheKey,
-    expiresAt: Date.now() + CACHE_TTL_MS,
-    data: payload,
-  };
-
-  return payload;
 }
 
 export async function setVmPowerState(
@@ -848,15 +920,30 @@ export async function setVmPowerState(
     spec: nextSpec,
   };
 
-  await prismRequest(
-    ctx,
-    config.prismUrl,
-    config,
-    "PUT",
-    `/api/nutanix/v3/vms/${encodeURIComponent(uuid)}`,
-    payload,
-    signal,
-  );
+  try {
+    await prismRequest(
+      ctx,
+      config.prismUrl,
+      config,
+      "PUT",
+      `/api/nutanix/v3/vms/${encodeURIComponent(uuid)}`,
+      payload,
+      signal,
+    );
+  } catch (err) {
+    await ctx.audit
+      .record({
+        action: "nutanix.vm.power",
+        resourceType: "nutanix_vm",
+        resourceId: uuid,
+        resourceName: vmName,
+        details: JSON.stringify({ state }),
+        success: false,
+        request,
+      })
+      .catch(() => undefined);
+    throw err;
+  }
 
   clearInventoryCache();
 
