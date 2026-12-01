@@ -507,6 +507,77 @@ describe("nutanix backend routes", () => {
     ]);
   });
 
+  it("does not share Termix host links between users through the cache", async () => {
+    const harness = await createServer({});
+    activeHarness = harness;
+
+    const first = await request(harness.port, "GET", "/status");
+    const linked = first.body.vms.find(
+      (vm: { name: string }) => vm.name === "web-01",
+    );
+    expect(linked.linkedHostId).toBe(101);
+    const prismCalls = harness.mock.fetches.length;
+
+    // Another actor with no hosts: Prism data comes from the cache, links must not.
+    (
+      harness.mock.ctx.hosts as unknown as { list: () => Promise<unknown[]> }
+    ).list = async () => [];
+    const second = await request(harness.port, "GET", "/status");
+    expect(harness.mock.fetches.length).toBe(prismCalls);
+    expect(
+      second.body.vms.every(
+        (vm: { linkedHostId: number | null }) => vm.linkedHostId === null,
+      ),
+    ).toBe(true);
+    expect(second.body.hosts[0].vmOverview.linkedToTermix).toBe(0);
+  });
+
+  it("refuses plain http endpoints so the password is never sent in clear text", async () => {
+    const harness = await createServer({
+      settings: {
+        prismUrl: "http://prism.example.test:9440",
+        username: "admin",
+        password: "secret-password",
+      },
+    });
+    activeHarness = harness;
+
+    const res = await request(harness.port, "GET", "/status");
+    expect(res.status).toBe(502);
+    expect(res.body.error).toContain("https://");
+    expect(harness.mock.fetches).toEqual([]);
+  });
+
+  it("keeps Prism error bodies out of the reply", async () => {
+    const harness = await createServer({
+      fetch: async () =>
+        new Response("stack trace with internal-secret-detail", {
+          status: 500,
+        }),
+    });
+    activeHarness = harness;
+
+    const res = await request(harness.port, "GET", "/status");
+    expect(res.status).toBe(502);
+    expect(res.body.error).toContain("HTTP 500");
+    expect(JSON.stringify(res.body)).not.toContain("internal-secret-detail");
+  });
+
+  it("limits import input", async () => {
+    const harness = await createServer({});
+    activeHarness = harness;
+
+    const longFolder = await request(harness.port, "POST", "/import-vms", {
+      folder: "x".repeat(129),
+    });
+    expect(longFolder.status).toBe(400);
+
+    const tooMany = await request(harness.port, "POST", "/import-vms", {
+      uuids: Array.from({ length: 1001 }, (_, i) => `vm-${i}`),
+    });
+    expect(tooMany.status).toBe(400);
+  });
+
   it("registers and executes operations actions", async () => {
     const harness = await createServer({});
     activeHarness = harness;

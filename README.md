@@ -29,7 +29,7 @@ In Termix, go to **Settings -> Plugins -> Nutanix** and configure:
 
 | Setting            | Required | Description                                                                                     |
 | :----------------- | :------: | :---------------------------------------------------------------------------------------------- |
-| `prismUrl`         |   Yes    | Base URL of Prism Central (e.g. `https://prism.example.com:9440`)                               |
+| `prismUrl`         |   Yes    | Base URL of Prism Central (e.g. `https://prism.example.com:9440`). Must use `https://`          |
 | `peUrl`            |    No    | Optional Prism Element URL for storage containers and AHV telemetry                             |
 | `username`         |   Yes    | Prism API username                                                                              |
 | `password`         |   Yes    | Prism API password (stored encrypted)                                                           |

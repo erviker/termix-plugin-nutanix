@@ -1,7 +1,7 @@
 {
   "id": "nutanix",
   "name": "Nutanix",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Monitor Nutanix Prism clusters, AHV hosts, storage containers, and virtual machines, control VM power state, and import VMs into Termix.",
   "author": {
     "name": "erviker"
